@@ -1,34 +1,15 @@
 import * as P from './parser.js';
 import * as store from './store.js';
+import { h, ltr, say, hm, hms, pad, stat, settingField } from './ui.js';
+import { SETTINGS, DEFAULTS } from './settings.js';
+import { devicePage } from './devicepage.js';
 import { drawCharts, timeAt, STATES } from './charts.js';
 
-const main = document.querySelector('main'), status = document.querySelector('#status');
+const main = document.querySelector('main');
 const picker = document.querySelector('#file');
 const POSTURES = ['X+', 'X−', 'Y+', 'Y−', 'Z+', 'Z−'];
 let redraw = null;
 
-function h(tag, props = {}, ...kids) {
-  const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else if (k in el && k !== 'list') el[k] = v;
-    else el.setAttribute(k, v);
-  }
-  el.append(...kids.flat().filter(k => k != null && k !== false));
-  return el;
-}
-const ltr = s => h('bdi', { dir: 'ltr' }, s);
-let hideTimer;
-// Save confirmations fade on their own; import results stay until tapped.
-const say = (s, brief) => {
-  clearTimeout(hideTimer);
-  status.textContent = s; status.hidden = !s;
-  if (brief) hideTimer = setTimeout(() => say(''), 2500);
-};
-status.addEventListener('click', () => say(''));
-const pad = n => String(n).padStart(2, '0');
-const hm = s => `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}`;
-const hms = s => `${hm(s)}:${pad(Math.floor(s) % 60)}`;
 const localInput = ms => {
   const d = new Date(ms);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -49,9 +30,31 @@ function download(name, text, type) {
 async function save(data, meta = {}) {
   const id = meta.demo ? 'demo' : P.fingerprint(data), old = await store.get(id);
   if (old && old.data.t.length >= data.t.length) return { id, result: 'same' };
-  await store.put({ start: null, notes: '', added: Date.now(), ...meta, ...(old && { start: old.start, notes: old.notes, added: old.added }),
+  await store.put({ start: null, notes: '', added: Date.now(), ...meta, ...(old && { start: old.start ?? meta.start ?? null, notes: old.notes, added: old.added }),
     id, data, summary: P.summarize(data) });
   return { id, result: old ? 'updated' : 'new' };
+}
+
+async function importCsv(name, text, meta = {}) {
+  const lines = [], fresh = [], count = { new: 0, updated: 0, same: 0 };
+  const p = P.parseCsv(text);
+  if (!p.recordings.length) return { fresh, lines: [`${name}: לא נמצאה הקלטה של דקה או יותר. צריך את הפלט של פקודת d מהמכשיר.`] };
+  for (const [i, data] of p.recordings.entries()) {
+    const r = await save(data, { ...meta, start: p.starts[i] });
+    count[r.result]++;
+    if (r.result === 'new') fresh.push(r.id);
+  }
+  lines.push(`${name}: ${count.new} חדשות, ${count.updated} עודכנו, ${count.same} כבר שמורות.`);
+  if (!p.ended) lines.push('הקובץ נקטע לפני הסוף (חסרה השורה ‎# end‎). ייתכן שחסרים נתונים.');
+  if (p.bad) lines.push(`דילגתי על ${p.bad} שורות פגומות.`);
+  if (p.short) lines.push(`דילגתי על ${p.short} הדלקות קצרות מדקה.`);
+  return { fresh, lines, ended: p.ended };
+}
+
+async function importDump(text, demo) {
+  const r = await importCsv('הורדה מהמכשיר', text, demo ? { demo: true } : {});
+  say(r.lines.join('\n') + (r.fresh.length ? '\nההקלטות מופיעות בלשונית "הקלטות".' : ''));
+  return !!r.ended;
 }
 
 async function importFiles(files) {
@@ -64,8 +67,8 @@ async function importFiles(files) {
         backup = JSON.parse(text);
         if (backup.app !== 'onyx' || !Array.isArray(backup.recordings)) throw new Error('לא קובץ גיבוי של האפליקציה');
       }
-      const count = { new: 0, updated: 0, same: 0 };
       if (backup) {
+        const count = { new: 0, updated: 0, same: 0 };
         for (const r of backup.recordings) for (const data of P.parseCsv(String(r.csv)).recordings) {
           const start = Number.isFinite(r.start) ? r.start : null;
           count[(await save(data, { start, notes: String(r.notes ?? '') })).result]++;
@@ -73,20 +76,8 @@ async function importFiles(files) {
         lines.push(`${file.name}: שוחזרו ${count.new + count.updated} הקלטות, ${count.same} כבר היו שמורות.`);
         continue;
       }
-      const p = P.parseCsv(text);
-      if (!p.recordings.length) {
-        lines.push(`${file.name}: לא נמצאה הקלטה של דקה או יותר. צריך את הפלט של פקודת d מהמכשיר.`);
-        continue;
-      }
-      for (const data of p.recordings) {
-        const r = await save(data);
-        count[r.result]++;
-        if (r.result === 'new') fresh.push(r.id);
-      }
-      lines.push(`${file.name}: ${count.new} חדשות, ${count.updated} עודכנו, ${count.same} כבר שמורות.`);
-      if (!p.ended) lines.push('הקובץ נקטע לפני הסוף (חסרה השורה ‎# end‎). ייתכן שחסרים נתונים.');
-      if (p.bad) lines.push(`דילגתי על ${p.bad} שורות פגומות.`);
-      if (p.short) lines.push(`דילגתי על ${p.short} הדלקות קצרות מדקה.`);
+      const r = await importCsv(file.name, text);
+      lines.push(...r.lines); fresh.push(...r.fresh);
     } catch (e) {
       lines.push(`${file.name}: הייבוא נכשל (${e.message}).`);
     }
@@ -116,6 +107,7 @@ async function home() {
     h('ul', { className: 'list' }, recs.map(r => h('li', {}, h('a', { href: '#' + r.id },
       h('strong', {}, title(r)),
       h('span', {}, 'שינה ', ltr(hm(r.summary.sleep)), ` · ${r.summary.events} אירועים · `, ltr(rate(r.summary)), ' לשעה'))))),
+    comparison(recs),
     real.length ? h('section', {}, h('h2', {}, 'גיבוי'),
       h('p', {}, 'ההקלטות נשמרות רק בדפדפן הזה. גיבוי שומר אותן אם נתוני הדפדפן נמחקים, ומעביר אותן לטלפון אחר דרך "פתיחת קובץ".'),
       h('button', { onclick: () => download(`onyx-backup-${localInput(Date.now()).slice(0, 10)}.json`, JSON.stringify({
@@ -125,7 +117,38 @@ async function home() {
   ];
 }
 
-const stat = (label, value) => h('div', {}, h('dt', {}, label), h('dd', {}, ltr(value)));
+function comparison(recs) {
+  const rows = recs.filter(r => r.summary.perHour != null).reverse(); // oldest first
+  if (rows.length < 2) return null;
+  const max = Math.max(...rows.map(r => r.summary.perHour), 1);
+  return h('section', {}, h('h2', {}, 'השוואה: אירועים לשעת שינה'),
+    h('p', { className: 'hint' }, 'ההשוואה הוגנת רק בין הקלטות עם אותן הגדרות במכשיר.'),
+    h('table', { className: 'compare' }, h('tbody', {}, rows.map(r => {
+      const bar = h('span', { className: 'hbar' });
+      bar.style.width = `${r.summary.perHour / max * 100}%`;
+      return h('tr', {}, h('th', {}, r.demo ? 'הדגמה' : r.start == null ? 'ללא תאריך' : new Date(r.start).toLocaleDateString('he-IL', { day: 'numeric', month: 'numeric' })),
+        h('td', { className: 'track' }, bar), h('td', {}, ltr(rate(r.summary))));
+    }))));
+}
+
+// Shows how other thresholds would have marked this recording. Changes nothing.
+function preview(rec) {
+  const out = h('div', { role: 'status' });
+  const fields = SETTINGS.filter(x => x.preview).map(x => settingField(x, DEFAULTS[x.key], 'pre-' + x.key));
+  const update = () => {
+    const cfg = {};
+    for (const f of fields) { const v = f.read(); if (v == null) { out.replaceChildren(h('p', {}, 'יש ערך מחוץ לטווח.')); return; } cfg[f.key] = v; }
+    const a = rec.summary, b = P.summarize({ ...rec.data, state: P.classify(rec.data, cfg) });
+    const row = (name, f) => h('tr', {}, h('th', {}, name), h('td', {}, ltr(f(a))), h('td', {}, ltr(f(b))));
+    out.replaceChildren(h('table', {}, h('thead', {}, h('tr', {}, ['', 'בהקלטה', 'עם הספים האלה'].map(x => h('th', {}, x)))),
+      h('tbody', {}, row('אירועים', x => String(x.events)), row('אירועים לשעה', rate), row('זמן שינה', x => hm(x.sleep)))));
+  };
+  fields.forEach(f => f.input.addEventListener('input', update));
+  update();
+  return h('details', {}, h('summary', {}, 'ניסוי ספים אחרים'),
+    h('p', { className: 'hint' }, 'חישוב מחדש על ההקלטה הזו בלבד. ההגדרות במכשיר לא משתנות.'),
+    h('div', { className: 'fields' }, fields.map(f => f.el)), out);
+}
 
 function detail(rec) {
   const d = rec.data, s = rec.summary, events = P.findEvents(d);
@@ -213,6 +236,7 @@ function detail(rec) {
       h('button', { onclick: () => { cursor = null; setView(0, Infinity); } }, 'הכול')),
     readout, charts,
     h('section', {}, h('h2', {}, 'אירועים'), events.length ? h('p', { className: 'hint' }, 'הסימון מתחיל אחרי 8 שניות שקט, והמשך נספר משם. לחיצה על שעה מציגה אותה בגרף.') : null, evList),
+    preview(rec),
     h('details', {}, h('summary', {}, 'סיכום לפי שעה'), h('table', {},
       h('thead', {}, h('tr', {}, ['משעה', 'דקות שינה', 'אירועים', 'נחירה (mg)'].map(x => h('th', {}, x)))),
       h('tbody', {}, s.hours.map(r => h('tr', {}, h('td', {}, ltr(timeText(rec, r.from))), h('td', {}, String(Math.round(r.sleep / 60))),
@@ -235,8 +259,11 @@ async function render() {
   redraw = null;
   const id = location.hash.slice(1);
   try {
-    const rec = id && await store.get(id);
-    const nodes = rec ? detail(rec) : await home();
+    const onDevice = id === 'device';
+    const rec = !onDevice && id && await store.get(id);
+    const nodes = onDevice ? devicePage({ rerender: () => { if (location.hash === '#device') render(); }, importDump, setRedraw: f => { redraw = f; } })
+      : rec ? detail(rec) : await home();
+    document.querySelectorAll('nav a').forEach(a => a.toggleAttribute('aria-current', (a.hash === '#device') === onDevice));
     main.replaceChildren(...nodes.filter(Boolean));
     redraw?.();
   } catch (e) {

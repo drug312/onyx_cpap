@@ -1,6 +1,7 @@
 // Network first, so updates arrive at once; the cache keeps the app usable offline.
-const CACHE = 'onyx-v1';
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'parser.js', 'store.js', 'charts.js', 'manifest.webmanifest',
+const CACHE = 'onyx-v2';
+const FILES = ['./', 'index.html', 'style.css', 'app.js', 'parser.js', 'store.js', 'charts.js', 'ui.js', 'settings.js',
+  'device.js', 'devicepage.js', 'sim.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))); });
 self.addEventListener('activate', e => e.waitUntil(caches.keys()

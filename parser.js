@@ -1,4 +1,6 @@
 // Pure data logic for logger files. No DOM, so it also runs under `node --test`.
+import { DEFAULTS } from './settings.js';
+
 export const COLS = ['t', 'state', 'flags', 'posture', 'motion', 'resp', 'snore'];
 export const HEADER = 't,state,flags,posture,motion_mg,resp_0.1mg,snore_0.1mg';
 export const AWAKE = 0, ASLEEP = 1, SUSPECT = 2, EVENT = 3, BOOT = 255;
@@ -17,12 +19,15 @@ function pack(rows) {
 export function parseCsv(text) {
   const segments = [];
   let cur = [], bad = 0, ended = false, sawHeader = false;
-  const cut = () => { if (cur.length) segments.push(cur); cur = []; };
+  let start = null;
+  const cut = () => { if (cur.length) segments.push({ rows: cur, start }); cur = []; start = null; };
   for (let line of text.replace(/^\uFEFF/, '').split(/\r\n|\n|\r/)) {
     // The Arduino serial monitor can prefix each line with "12:34:56.789 -> ".
     line = line.replace(/^\s*[\d:.]+\s*->\s*/, '').trim();
     if (!line) continue;
     if (line.startsWith('t,state,')) { cut(); sawHeader = true; ended = false; continue; }
+    const boot = line.match(/^#\s*boot\b.*\bepoch=(\d+)/); // power-on time, when the device knows it
+    if (boot) { cut(); if (Number(boot[1])) start = Number(boot[1]) * 1000; continue; }
     if (/^#\s*end/i.test(line)) { ended = true; continue; }
     const parts = line.split(',');
     if (!/^\d/.test(line) || parts.length < 2) continue; // log chatter
@@ -35,8 +40,8 @@ export function parseCsv(text) {
     cur.push(r);
   }
   cut();
-  const kept = segments.filter(s => s.length >= MIN_RECORDS);
-  return { recordings: kept.map(pack), bad, ended, sawHeader, short: segments.length - kept.length };
+  const kept = segments.filter(s => s.rows.length >= MIN_RECORDS);
+  return { recordings: kept.map(s => pack(s.rows)), starts: kept.map(s => s.start), bad, ended, sawHeader, short: segments.length - kept.length };
 }
 
 // Identity comes from the opening records, so a later, longer dump of the same
@@ -97,6 +102,19 @@ export function summarize(d) {
   };
 }
 
+// Re-run the firmware's once-per-second decision with other thresholds.
+export function classify(d, cfg) {
+  const out = new Uint8Array(d.t.length);
+  let still = 0, quiet = 0;
+  for (let i = 0; i < out.length; i++) {
+    if (d.motion[i] > cfg.motion_thr) { still = quiet = 0; continue; }
+    if (++still < cfg.sleep_after) continue;
+    quiet = d.resp[i] >= cfg.resp_thr || d.snore[i] >= cfg.snore_thr ? 0 : quiet + 1;
+    out[i] = quiet >= cfg.quiet_s ? EVENT : quiet >= 3 ? SUSPECT : ASLEEP;
+  }
+  return out;
+}
+
 export function lowerBound(a, x) {
   let lo = 0, hi = a.length;
   while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < x) lo = m + 1; else hi = m; }
@@ -114,14 +132,14 @@ export function demoData() {
     else if (quiet) quiet--;
     else if (rnd() < 0.0016) quiet = 5 + Math.floor(rnd() * 14);
     if (rnd() < 0.0004) posture = Math.floor(rnd() * 6);
-    const q = quiet ? (rows[t - 1]?.q ?? 0) + 1 : 0;
-    const state = awake ? 0 : q >= 8 ? 3 : q >= 3 ? 2 : 1;
-    const row = [t, state, state === 3 ? 1 : 0, posture,
-      Math.round(awake ? 40 + rnd() * 500 : 3 + rnd() * 9 + (rnd() < 0.002 ? 180 : 0)),
+    const q = quiet > 0;
+    rows.push([t, 0, 0, posture,
+      Math.round(awake ? 40 + rnd() * 500 : 3 + rnd() * 9 + (rnd() < 0.0002 ? 180 : 0)),
       Math.round(q ? 4 + rnd() * 5 : 55 + 20 * Math.sin(t / 900) + rnd() * 25),
-      Math.round(awake || q ? 5 + rnd() * 8 : 25 + 22 * Math.sin(t / 1500) + rnd() * 30)];
-    row.q = q;
-    rows.push(row);
+      Math.round(awake || q ? 5 + rnd() * 8 : 25 + 22 * Math.sin(t / 1500) + rnd() * 30)]);
   }
-  return pack(rows);
+  const d = pack(rows);
+  d.state = classify(d, DEFAULTS);
+  d.flags = d.state.map(s => s === EVENT ? 1 : 0);
+  return d;
 }
