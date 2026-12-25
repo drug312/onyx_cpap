@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Onyx – יומן שינה</title>
+<meta name="description" content="צפייה בהקלטות השינה מהלוגר">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1a1a19" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-title" content="Onyx">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><h1>Onyx</h1></header>
+<p id="status" role="status" hidden></p>
+<main></main>
+<!-- No accept filter: phones often mislabel .csv files and would grey them out. -->
+<input id="file" type="file" multiple hidden aria-label="בחירת קובץ">
+<script type="module" src="app.js"></script>
+</body>
+</html>
