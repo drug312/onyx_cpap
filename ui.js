@@ -9,7 +9,7 @@ export function h(tag, props = {}, ...kids) {
   return el;
 }
 export const ltr = s => h('bdi', { dir: 'ltr' }, s);
-const status = document.querySelector('#status');
+const status = globalThis.document?.querySelector('#status');
 let hideTimer;
 // Save confirmations fade on their own; import results stay until tapped.
 export const say = (s, brief) => {
@@ -17,7 +17,7 @@ export const say = (s, brief) => {
   status.textContent = s; status.hidden = !s;
   if (brief) hideTimer = setTimeout(() => say(''), 2500);
 };
-status.addEventListener('click', () => say(''));
+status?.addEventListener('click', () => say(''));
 export const pad = n => String(n).padStart(2, '0');
 export const hm = s => `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}`;
 export const hms = s => `${hm(s)}:${pad(Math.floor(s) % 60)}`;

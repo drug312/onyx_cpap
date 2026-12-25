@@ -5,6 +5,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { classify, demoData } from '../parser.js';
+import { encode, decode } from '../records.js';
 import { SETTINGS, DEFAULTS } from '../settings.js';
 
 const skip = spawnSync('g++', ['--version']).status !== 0 && 'g++ not installed';
@@ -37,6 +38,18 @@ test('breathing, snoring and movement land in their own channel', { skip }, () =
   const breath = tone(0.5, 10), snore = tone(50, 10), still = tone(1, 0);
   assert.ok(breath[1] > 40 && breath[2] < 5, `breath ${breath}`);
   assert.ok(snore[2] > 40 && snore[1] < 10, `snore ${snore}`);
-  assert.deepEqual(still, [0, 0, 0, 4]);
+  assert.deepEqual(still, [0, 0, 0, 4, ...Array(5).fill([0, 0, 10000]).flat()]);
+  assert.ok(new Set(breath.slice(4).filter((_, i) => i % 3 === 2)).size > 1, 'the wave moves');
   assert.ok(tone(1, 300)[0] > 80);
+});
+test('storage never overwrites, wraps, restarts and survives power cuts', { skip }, () => {
+  assert.match(run(['ring']), /^ok \d+$/);
+});
+test('packed records are the same in firmware and app', { skip }, () => {
+  const r = { state: 3, flags: 1, posture: 4, t: 70000, motion: 300, resp: 21, snore: 9, sound: 41, batt: 3900, wave: Int16Array.from({ length: 15 }, (_, i) => i * 700 - 5000) };
+  const bytes = encode(r);
+  assert.equal(run(['record']), Buffer.from(bytes).toString('hex'));
+  const { number, ...back } = decode(bytes);
+  assert.deepEqual(back, r);
+  bytes[20] ^= 1; assert.equal(decode(bytes), null);
 });

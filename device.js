@@ -2,7 +2,7 @@
 const SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 const TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
-export const PROTOCOL = 1;
+export const PROTOCOL = 2;
 export const canBluetooth = () => !!navigator.bluetooth;
 
 export async function bluetoothTransport() {
@@ -84,7 +84,7 @@ export class Device {
   }
   async init() {
     this.info = await this.#read('hello', '#hello');
-    if (this.info.proto !== PROTOCOL) throw new Error(`גרסת פרוטוקול ${this.info.proto} לא נתמכת`);
+    if (this.info.proto !== PROTOCOL) throw new Error(`הקושחה והאפליקציה לא באותה גרסה (${this.info.proto} מול ${PROTOCOL}). עדכן את שתיהן`);
     await this.request(`time ${Math.round(Date.now() / 1000)}`);
     await this.refresh();
   }
@@ -97,19 +97,6 @@ export class Device {
     await this.request('set ' + Object.entries(values).map(([k, v]) => `${k}=${v}`).join(' '));
     this.config = await this.#read('get', '#cfg');
     for (const [k, v] of Object.entries(values)) if (this.config[k] !== v) throw new Error(`הערך ${k} לא נשמר במכשיר`);
-  }
-  // On a lost connection the error carries what already arrived.
-  async dump(onProgress) {
-    const lines = [];
-    let total = 0;
-    try {
-      await this.request('dump', l => {
-        if (l.startsWith('#dump ')) { total = parsePairs(l).records || 0; return; }
-        lines.push(l);
-        if (lines.length % 200 === 0) onProgress?.(lines.length, total);
-      }, 15000);
-    } catch (e) { e.partial = lines.join('\n'); throw e; }
-    return lines.join('\n');
   }
   close() { this.tr.close(); this.tr.onClose?.(); }
 }

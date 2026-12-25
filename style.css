@@ -59,3 +59,8 @@ input[aria-invalid=true] { border: 2px solid var(--bad); }
 .compare th { width: 1%; white-space: nowrap; font-weight: 400; }
 .compare td:last-child { width: 1%; }
 .hbar { display: block; height: 16px; min-width: 2px; background: var(--s1); border-radius: 4px 0 0 4px; }
+.notice { margin: 14px 0; padding: 12px 14px; border-radius: 8px; background: var(--soft); }
+.notice p { margin: 0 0 6px; }
+.notice.warn, .notice.full { border: 2px solid var(--bad); }
+.notice.full { font-weight: 600; }
+.marker button { width: 100%; min-height: 60px; font-weight: 600; }

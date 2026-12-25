@@ -5,7 +5,7 @@
 #include <string.h>
 #include <math.h>
 
-enum : uint8_t { AWAKE = 0, ASLEEP = 1, SUSPECT = 2, EVENT = 3, CLOCK_MARK = 254, BOOT_MARK = 255 };
+enum : uint8_t { AWAKE = 0, ASLEEP = 1, SUSPECT = 2, EVENT = 3 };
 enum : uint8_t { FLAG_WOULD_VIBRATE = 1, FLAG_VIBRATED = 2 };
 static const int MOTOR_PWM_MAX = 178; // 3 V motor on a battery of up to 4.2 V: never above 70%
 
@@ -53,28 +53,33 @@ struct LowPass {
   float step(float x) { return y += a * (x - y); }
 };
 
-struct Second { uint16_t motion, resp, snore; uint8_t posture; uint16_t samples; };
+struct Second { uint16_t motion, resp, snore; uint8_t posture; uint16_t samples; int16_t wave[15]; };
 
-// Input in mg. motion: peak below 6 Hz. resp: RMS 0.15-2.5 Hz. snore: RMS 20-100 Hz.
+// Input in mg. wave: five 0.2 s averages per axis below 2 Hz, which keeps slow neck tilt. motion: peak below 6 Hz. resp: RMS 0.15-2.5 Hz. snore: RMS 20-100 Hz.
 struct Signal {
-  LowPass base, lpResp, lpMotion, lpSnore, lpTop, axis[3];
+  LowPass base, lpResp, lpMotion, lpSnore, lpTop, axis[3], slow[3];
+  static const int WAVE_MAX = 800; // more than the sensor FIFO can hand over at once
+  float w[WAVE_MAX][3];
   bool primed = false;
   float peak = 0, now = 0; double sumResp = 0, sumSnore = 0; uint32_t n = 0;
   void init(float fs) {
     base.init(0.15f, fs); lpResp.init(2.5f, fs); lpMotion.init(6, fs); lpSnore.init(20, fs); lpTop.init(100, fs);
     for (auto &f : axis) f.init(0.5f, fs);
+    for (auto &f : slow) f.init(2, fs);
   }
   void add(float x, float y, float z) {
     float m = sqrtf(x * x + y * y + z * z);
     if (!primed) { // start settled at 1 g instead of ramping up from zero
       base.y = lpResp.y = lpMotion.y = lpSnore.y = lpTop.y = m;
-      axis[0].y = x; axis[1].y = y; axis[2].y = z;
+      axis[0].y = slow[0].y = x; axis[1].y = slow[1].y = y; axis[2].y = slow[2].y = z;
       primed = true;
     }
     float b = base.step(m), r = lpResp.step(m) - b;
     now = fabsf(lpMotion.step(m) - b);
     float top = lpTop.step(m), s = top - lpSnore.step(top);
     axis[0].step(x); axis[1].step(y); axis[2].step(z);
+    float v[3] = {x, y, z};
+    for (int k = 0; k < 3; k++) { float q = slow[k].step(v[k]); if (n < WAVE_MAX) w[n][k] = q; }
     if (now > peak) peak = now;
     sumResp += r * r; sumSnore += s * s; n++;
   }
@@ -83,6 +88,12 @@ struct Signal {
     Second o = {};
     o.samples = n > 65535 ? 65535 : n;
     if (n) { o.motion = clamp(peak); o.resp = clamp(10 * sqrt(sumResp / n)); o.snore = clamp(10 * sqrt(sumSnore / n)); }
+    uint32_t m = n < WAVE_MAX ? n : WAVE_MAX;
+    for (uint32_t b = 0; b < 5 && m >= 5; b++) for (int a = 0; a < 3; a++) {
+      float sum = 0; uint32_t from = m * b / 5, to = m * (b + 1) / 5;
+      for (uint32_t i = from; i < to; i++) sum += w[i][a];
+      o.wave[b * 3 + a] = (int16_t)lroundf(10 * sum / (to - from));
+    }
     int k = 0;
     for (int i = 1; i < 3; i++) if (fabsf(axis[i].y) > fabsf(axis[k].y)) k = i;
     o.posture = k * 2 + (axis[k].y < 0);

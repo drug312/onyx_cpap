@@ -1,6 +1,6 @@
-# פרוטוקול בין האפליקציה למכשיר, גרסה 1
+# פרוטוקול בין האפליקציה למכשיר, גרסה 2
 
-**מצב:** האפליקציה נבדקה מול מכשיר מדומה (`sim.js`). הקושחה (`firmware/onyx_logger`) מתקמפלת והלוגיקה שלה נבדקה במחשב, אבל היא עוד לא רצה על לוח אמיתי.
+**מצב:** קוד הקושחה רץ במחשב עם חומרה מדומה מול קוד האפליקציה (`test/simulated.test.js`), והוא מתקמפל ללוח. Bluetooth, החיישן, המיקרופון והמנוע עוד לא נבדקו על לוח אמיתי.
 
 ## Transport
 
@@ -19,21 +19,37 @@ The app sends one command at a time. Each ends with `#ok <command>` or `#err <co
 
 | Command | Lines before `#ok` |
 |---|---|
-| `hello` | `#hello proto=1 fw=<version> board=<name>` |
+| `hello` | `#hello proto=2 fw=<version> board=<name> log=<log id>` |
 | `time <unix seconds>` | sets the clock |
-| `status` | `#status t= state= batt_mv= records= capacity= log=0/1 live=0/1 imu=0/1` |
+| `status` | `#status t= state= batt_mv= first= next= room= capacity= foreign=0/1 boot= epoch= log=0/1 live=0/1 imu=0/1` |
 | `get` | `#cfg <key>=<value> …` (all keys) |
 | `set <key>=<value> …` | all or nothing; stored across restarts |
 | `defaults` | restores the defaults below |
-| `log 0/1` | stops or starts logging |
-| `live 0/1` | while on, `#live <CSV row>` once per second, also between other replies |
-| `dump` | `#dump records=N`, the CSV header, rows, `# end` |
-| `erase` | erases recordings, keeps settings |
+| `log 0/1` | stops or starts recording |
+| `live 0/1` | while on, `#live t,state,flags,posture,motion,resp,snore,sound` once per second, also between other replies |
+| `read <from> <count>` | `r <number> <base64 of the 48-byte record>` per record |
+| `free <number>` | the app has saved every record before this one; the device may reuse that space |
+| `wipe` | erases everything, saved or not; keeps settings |
+| `dump` | CSV of everything stored, ending in `# end` (for a USB terminal) |
 | `motor` | one `pulse1_ms` pulse at `motor_pwm` |
+| `pin` | USB only: the Bluetooth pairing code |
 
-CSV: `t,state,flags,posture,motion_mg,resp_0.1mg,snore_0.1mg`. Every power-on begins with a row whose
-state is 255. `# clock t=<s> epoch=<unix seconds>` anywhere within a power-on gives the real time at second `t`.
+`first`/`next`: numbers of the oldest stored record and of the next one. `room`/`capacity`: in records, one per second.
+`boot`: number of the current power-on mark, or -1. `epoch`: unix time at `t=0`, or 0. `foreign=1`: flash holds other
+data, such as recordings of firmware 1; recording waits for `wipe`.
+
+## Records and offloading
+
+Layout: `firmware/onyx_logger/storage.h`. One record per second: state, movement, breathing and snoring levels, sound
+level, battery, five samples of x, y, z below 2 Hz, and a CRC. 2 MB hold about 12 hours. Special states: 255 power-on,
+254 clock (unix time in the first 4 wave bytes), 253 seconds lost because memory was full.
 In `flags`, bit 0 marks a second where a pulse was due and bit 1 a second shaken by the motor.
+
+1. The app reads from the first number it does not have, and checks numbers and CRCs.
+2. It saves the records and its position in one database transaction.
+3. Only then does it send `free`. The device erases whole 85-record sectors, oldest first, and always keeps the newest.
+
+Nothing is ever overwritten. With no room left the device stops recording, keeps everything, and later notes the lost time.
 
 ## Settings
 
@@ -53,8 +69,10 @@ In `flags`, bit 0 marks a second where a pulse was due and bit 1 a second shaken
 
 - Validate every range itself, and clamp the motor to 178/255 at the point of output as well.
 - Vibration is off by default and never runs while awake.
-- Bluetooth work must not delay the 416 Hz sampling; `dump` yields between rows.
+- Bluetooth work must not delay the 416 Hz sampling; transfers yield between rows.
 - Require pairing with the board's PIN, so that a stranger nearby cannot erase or reconfigure.
   The USB-only command `pin` shows it.
 - At most three pulses, 5 s apart, then a one-minute pause. Movement ends a pulse at once.
 - Losing the connection turns `live` off and does not affect logging.
+- Sound is reduced to one level per second inside the interrupt. Audio is never stored or sent.
+- Red LED: a blink every 10 s below 3 hours of room; a double blink every 2 s when recording has stopped. Never the motor.

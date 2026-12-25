@@ -9,7 +9,7 @@ const nice = v => {
 };
 
 // Charts share one time window; each has its own single y axis.
-export function drawCharts(root, d, view, clock, cursor) {
+export function drawCharts(root, d, view, clock, cursor, markers = []) {
   const css = getComputedStyle(document.documentElement);
   const color = n => css.getPropertyValue(n).trim();
   for (const canvas of root.querySelectorAll('canvas')) {
@@ -52,10 +52,31 @@ export function drawCharts(root, d, view, clock, cursor) {
         for (let c = 0; c <= cols; c++) if (s[c])
           g.fillRect(LEFT + c, y + 3, Math.min(k === EVENT ? Math.max(2, wide) : wide, w - RIGHT - LEFT - c), lane - 6);
       });
+    } else if (kind === 'wave') {
+      g.textAlign = 'center';
+      if (view[1] - view[0] > 900) { g.fillText('הגדל עד 15 דקות כדי לראות את הגל', LEFT + pw / 2, TOP + ph / 2); continue; }
+      let max = 0;
+      for (let i = i0 * 5; i < i1 * 5; i++) max = Math.max(max, Math.abs(d.signal[i]));
+      max = nice(max);
+      const y = v => TOP + ph / 2 - v / max * ph / 2;
+      g.textAlign = 'right';
+      for (const v of [-max, 0, max]) {
+        g.strokeStyle = color(v ? '--grid' : '--axis');
+        g.beginPath(); g.moveTo(LEFT, y(v)); g.lineTo(w - RIGHT, y(v)); g.stroke();
+        g.fillText(String(v), LEFT - 6, y(v) + 4);
+      }
+      g.strokeStyle = color('--s1'); g.lineWidth = view[1] - view[0] > 180 ? 1.25 : 2; g.lineJoin = 'round';
+      g.beginPath();
+      for (let i = i0; i < i1; i++) for (let k = 0; k < 5; k++) {
+        const px = Math.min(w - RIGHT, x(d.t[i] + k / 5));
+        if (!k && (i === i0 || d.t[i] - d.t[i - 1] > 1)) g.moveTo(px, y(d.signal[i * 5])); else g.lineTo(px, y(d.signal[i * 5 + k]));
+      }
+      g.stroke();
     } else {
-      const src = d[kind], scale = kind === 'motion' ? 1 : 10, peak = kind !== 'resp';
+      const src = d[kind], scale = kind === 'resp' || kind === 'snore' ? 10 : 1, peak = kind !== 'resp' && kind !== 'bpm';
       const val = new Float64Array(cols), cnt = new Uint32Array(cols);
       for (let i = i0; i < i1; i++) {
+        if (Number.isNaN(src[i])) continue;
         const c = Math.min(cols - 1, Math.floor((x(d.t[i]) - LEFT) / pw * cols)), v = src[i] / scale;
         val[c] = peak ? Math.max(val[c], v) : val[c] + v;
         cnt[c]++;
@@ -82,6 +103,11 @@ export function drawCharts(root, d, view, clock, cursor) {
         last = c;
       }
       g.stroke();
+    }
+    for (const t of markers) if (t >= view[0] && t <= view[1]) {
+      g.strokeStyle = g.fillStyle = color('--ink2'); g.lineWidth = 1.5;
+      g.setLineDash([6, 4]); g.beginPath(); g.moveTo(x(t), TOP); g.lineTo(x(t), TOP + ph); g.stroke(); g.setLineDash([]);
+      g.beginPath(); g.moveTo(x(t) - 5, 1); g.lineTo(x(t) + 5, 1); g.lineTo(x(t), TOP); g.fill();
     }
     if (cursor != null && cursor >= view[0] && cursor <= view[1]) {
       g.strokeStyle = color('--ink'); g.lineWidth = 1;

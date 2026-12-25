@@ -8,26 +8,29 @@
 #include <InternalFileSystem.h>
 #include <Adafruit_SPIFlash.h>
 #include <LSM6DS3.h>
+#include <PDM.h>
 #include <Wire.h>
 #include <initializer_list>
 #include "logic.h"
+#include "storage.h"
 
-static const char FW[] = "2.0";
+static const char FW[] = "3.0";
 static const int MOTOR_PIN = D2;
 static const float SAMPLE_HZ = 416;
 
-// ---------- recordings in external flash; same 16-byte layout as firmware 1 ----------
-struct __attribute__((packed, aligned(4))) Record {
-  uint8_t magic, state, flags, posture; uint32_t t; uint16_t motion, resp, snore, spare;
-};
-static_assert(sizeof(Record) == 16, "record layout");
-static const uint8_t MAGIC = 0xA5;
-static const uint32_t SECTOR = 4096, BLOCK = 65536;
+// ---------- recordings in external flash ----------
 Adafruit_FlashTransport_QSPI qspi;
 Adafruit_SPIFlash flash(&qspi);
-uint32_t capacity = 0, count = 0;
-bool logging = true, clockStored = false;
-int32_t eraseBlock = -1; // block being erased, counting down
+struct FlashPort {
+  bool read(uint32_t a, void *p, uint32_t n) { return flash.readBuffer(a, (uint8_t *)p, n) == n; }
+  bool write(uint32_t a, const void *p, uint32_t n) { return flash.writeBuffer(a, (const uint8_t *)p, n) == n; }
+  bool eraseSector(uint32_t s) { return flash.eraseSector(s); }
+} port;
+RingLog<FlashPort> rec(port);
+bool logging = true;
+// Marks wait here until there is room, so a boot with full memory is still marked later.
+bool bootDue = true, clockDue = false;
+uint32_t bootIndex = 0xFFFFFFFF, lostSeconds = 0; // lostSeconds: not recorded because memory was full
 
 LSM6DS3 imu(I2C_MODE, 0x6A);
 Settings cfg;
@@ -58,7 +61,7 @@ void pulse(int ms) {
 
 // ---------- links: Bluetooth and USB speak the same protocol ----------
 struct Link {
-  char tx[2048]; uint16_t head = 0, used = 0;
+  char tx[4096]; uint16_t head = 0, used = 0;
   char line[256]; uint16_t len = 0; bool overflow = false, live = false;
   size_t room() const { return sizeof tx - used; }
   void print(const char *s) { // whole lines or nothing, so lines are never cut
@@ -68,13 +71,14 @@ struct Link {
     used += n;
   }
   void printf(const char *f, ...) __attribute__((format(printf, 2, 3))) {
-    char b[256]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); print(b);
+    char b[320]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); print(b);
   }
   void reset() { head = used = len = 0; overflow = live = false; }
 };
 Link ble, usb;
-Link *dumpTo = NULL, *eraseFor = NULL;
-uint32_t dumpAt = 0, dumpEnd = 0;
+Link *jobTo = NULL, *wipeFor = NULL; // jobTo: who is receiving a dump (CSV) or read (packed records)
+uint32_t jobAt = 0, jobEnd = 0;
+bool jobCsv = false;
 
 BLEService uart("6e400001-b5a3-f393-e0a9-e50e24dcca9e");
 BLECharacteristic rxd("6e400002-b5a3-f393-e0a9-e50e24dcca9e");
@@ -145,34 +149,38 @@ bool saveSettings(const Settings &s) {
 }
 
 // ---------- recordings ----------
-bool readRecord(uint32_t i, Record &r) { return flash.readBuffer(i * 16, (uint8_t *)&r, 16) == 16; }
-
-void findEnd() { // records are contiguous from address 0
-  uint32_t lo = 0, hi = capacity;
-  Record r;
-  while (lo < hi) {
-    uint32_t mid = (lo + hi) / 2;
-    if (readRecord(mid, r) && r.magic == MAGIC) lo = mid + 1; else hi = mid;
-  }
-  count = lo;
-}
-
-bool append(Record r) {
-  if (!logging || eraseBlock >= 0 || count >= capacity) return false;
-  r.magic = MAGIC;
-  uint32_t addr = count * 16;
-  if (addr % SECTOR == 0 && !flash.eraseSector(addr / SECTOR)) return false;
-  if (flash.writeBuffer(addr, (const uint8_t *)&r, 16) != 16) return false;
-  count++;
-  return true;
-}
-void bootMark() { Record r = {}; r.state = BOOT_MARK; append(r); clockStored = false; }
-void clockMark() {
-  if (!bootEpoch || clockStored) return;
+uint32_t markNumber(const Record &r) { return (uint16_t)r.wave[0] | (uint32_t)(uint16_t)r.wave[1] << 16; }
+bool mark(uint8_t kind, uint32_t number) {
   Record r = {};
-  uint32_t now = bootEpoch + upSeconds;
-  r.state = CLOCK_MARK; r.t = upSeconds; r.motion = now & 0xFFFF; r.resp = now >> 16;
-  clockStored = append(r);
+  r.state = kind; r.t = upSeconds; r.wave[0] = number & 0xFFFF; r.wave[1] = number >> 16;
+  return rec.append(r);
+}
+void store(const Record &r) {
+  if (!logging) return;
+  if (!rec.room() || rec.wipeLeft) { if (!rec.foreign && !rec.wipeLeft) lostSeconds++; return; }
+  if (bootDue) { uint32_t i = rec.next(); if (!mark(BOOT_MARK, 0)) return; bootIndex = i; bootDue = false; }
+  if (lostSeconds && mark(GAP_MARK, lostSeconds)) lostSeconds = 0;
+  if (clockDue && mark(CLOCK_MARK, bootEpoch + upSeconds)) clockDue = false;
+  rec.append(r);
+}
+
+// ---------- microphone: only a level is computed; sound is never kept or sent ----------
+volatile uint64_t micSum = 0; volatile int64_t micDc = 0; volatile uint32_t micN = 0;
+void onSound() { // interrupt: 256 samples every 16 ms
+  static int16_t b[256];
+  int n = PDM.read(b, sizeof b) / 2;
+  uint32_t sq = 0; int32_t dc = 0; uint64_t sum = 0;
+  for (int i = 0; i < n; i++) { sq = (int32_t)b[i] * b[i]; sum += sq; dc += b[i]; }
+  micSum += sum; micDc += dc; micN += n;
+}
+uint8_t soundLevel() { // dB above one step, 0 when there is no signal
+  noInterrupts();
+  double sum = micSum, dc = micDc; uint32_t n = micN;
+  micSum = 0; micDc = 0; micN = 0;
+  interrupts();
+  if (!n) return 0;
+  double var = sum / n - (dc / n) * (dc / n);
+  return var <= 1 ? 0 : (uint8_t)min(96.0, 10 * log10(var) + 0.5);
 }
 
 // ---------- accelerometer: its FIFO keeps every sample while flash or Bluetooth is busy ----------
@@ -209,6 +217,7 @@ void readImu() {
 // ---------- once per second ----------
 void everySecond() {
   upSeconds++;
+  uint8_t sound = soundLevel();
   if (upSeconds % 30 == 1) battMv = analogRead(PIN_VBAT) * 3600.0f / 4096 * 1510 / 510;
   Second s = sig.take();
   if (s.samples < SAMPLE_HZ / 2) { // no trustworthy data: leave a gap, never call it quiet
@@ -222,13 +231,14 @@ void everySecond() {
   shaken = motorOn || (int32_t)(millis() - motorEndMs) < 300;
   Record r = {};
   r.state = state; r.posture = s.posture; r.t = upSeconds; r.motion = s.motion; r.resp = s.resp; r.snore = s.snore;
+  r.sound = sound; r.batt = constrain(battMv / 20, 0, 255);
+  memcpy(r.wave, s.wave, sizeof r.wave);
   if (vibrated) r.flags |= FLAG_VIBRATED;
   int ms = ladder.step(cfg, state == EVENT, upSeconds);
   if (ms) { r.flags |= FLAG_WOULD_VIBRATE; if (cfg.v[VIB]) pulse(ms); }
-  clockMark();
-  append(r);
+  store(r);
   for (Link *l : {&ble, &usb}) if (l->live)
-    l->printf("#live %lu,%u,%u,%u,%u,%u,%u\n", (unsigned long)r.t, r.state, r.flags, r.posture, r.motion, r.resp, r.snore);
+    l->printf("#live %lu,%u,%u,%u,%u,%u,%u,%u\n", (unsigned long)r.t, r.state, r.flags, r.posture, r.motion, r.resp, r.snore, r.sound);
 }
 
 // ---------- commands ----------
@@ -237,23 +247,23 @@ void command(Link &l, char *text) {
   if (args) *args++ = 0; else args = text + strlen(text);
   // One-letter commands of firmware 1, for the USB terminal.
   const char *c = text;
-  if (!strcmp(c, "d")) c = "dump"; else if (!strcmp(c, "e")) c = "erase"; else if (!strcmp(c, "s")) c = "status";
+  if (!strcmp(c, "d")) c = "dump"; else if (!strcmp(c, "e")) c = "wipe"; else if (!strcmp(c, "s")) c = "status";
   else if (!strcmp(c, "m")) c = "motor"; else if (!strcmp(c, "l")) { c = "live"; args = (char *)(l.live ? "0" : "1"); }
   const char *err = NULL;
   bool on = !strcmp(args, "1"), toggle = on || !strcmp(args, "0");
 
-  if (!strcmp(c, "hello")) l.printf("#hello proto=1 fw=%s board=xiao_nrf52840_sense\n", FW);
+  if (!strcmp(c, "hello")) l.printf("#hello proto=2 fw=%s board=xiao_nrf52840_sense log=%08lx\n", FW, (unsigned long)rec.log);
   else if (!strcmp(c, "time")) {
     uint32_t now = strtoul(args, NULL, 10);
     if (now < 1700000000u) err = "range";
     else {
       uint32_t boot = now - upSeconds;
-      if (abs((int32_t)(boot - bootEpoch)) > 2) { bootEpoch = boot; clockStored = false; }
-      clockMark();
+      if (abs((int32_t)(boot - bootEpoch)) > 2) { bootEpoch = boot; clockDue = true; }
     }
   } else if (!strcmp(c, "status"))
-    l.printf("#status t=%lu state=%u batt_mv=%d records=%lu capacity=%lu log=%d live=%d imu=%d\n", (unsigned long)upSeconds, state,
-      battMv, (unsigned long)count, (unsigned long)capacity, logging && count < capacity, l.live, imuReady);
+    l.printf("#status t=%lu state=%u batt_mv=%d first=%lu next=%lu room=%lu capacity=%lu foreign=%d boot=%ld epoch=%lu log=%d live=%d imu=%d\n",
+      (unsigned long)upSeconds, state, battMv, (unsigned long)rec.first(), (unsigned long)rec.next(), (unsigned long)rec.room(),
+      (unsigned long)rec.capacity(), rec.foreign, (long)(int32_t)bootIndex, (unsigned long)bootEpoch, logging && rec.room(), l.live, imuReady);
   else if (!strcmp(c, "get")) {
     char b[240]; int n = snprintf(b, sizeof b, "#cfg");
     for (int i = 0; i < KEY_COUNT; i++) n += snprintf(b + n, sizeof b - n, " %s=%ld", KEYS[i].name, (long)cfg.v[i]);
@@ -265,23 +275,30 @@ void command(Link &l, char *text) {
     if (!err) { cfg = next; if (!cfg.v[VIB]) motorOff(); }
   } else if (!strcmp(c, "log")) {
     if (!toggle) err = "syntax";
-    else if (on && !capacity) err = "no flash";
-    else if (on && count >= capacity) err = "full";
     else logging = on;
   } else if (!strcmp(c, "live")) { if (toggle) l.live = on; else err = "syntax"; }
   else if (!strcmp(c, "motor")) { if (cfg.v[MOTOR_PWM]) pulse(cfg.v[PULSE1_MS]); else err = "strength is 0"; }
   else if (!strcmp(c, "pin") && &l == &usb) l.printf("#pin %s\n", pin);
-  else if (!strcmp(c, "dump")) {
-    if (dumpTo || eraseBlock >= 0) err = "busy";
+  else if (!strcmp(c, "dump") || !strcmp(c, "read")) {
+    bool csv = *c == 'd';
+    char *end = args;
+    uint32_t from = csv ? rec.first() : strtoul(args, &end, 10), n = csv ? rec.next() - from : strtoul(end, NULL, 10);
+    if (jobTo || rec.wipeLeft) err = "busy";
+    else if (from < rec.first() || from > rec.next() || (!csv && !n)) err = "range";
     else {
-      dumpTo = &l; dumpAt = 0; dumpEnd = count;
-      l.printf("#dump records=%lu\nt,state,flags,posture,motion_mg,resp_0.1mg,snore_0.1mg\n", (unsigned long)dumpEnd);
+      jobTo = &l; jobCsv = csv; jobAt = from; jobEnd = min(rec.next(), from + n);
+      if (csv) {
+        l.print("t,state,flags,posture,motion_mg,resp_0.1mg,snore_0.1mg,sound_db,batt_mv");
+        for (int i = 0; i < 15; i++) l.printf(",%c%d", "xyz"[i % 3], i / 3);
+        l.print("\n");
+      }
       return; // #ok follows the last row
     }
-  } else if (!strcmp(c, "erase")) {
-    if (dumpTo || eraseBlock >= 0) err = "busy";
-    else if (!capacity) err = "no flash";
-    else { eraseFor = &l; eraseBlock = (capacity * 16 - 1) / BLOCK; return; }
+  } else if (!strcmp(c, "free")) { if (jobTo || !*args || !rec.freeTo(strtoul(args, NULL, 10))) err = "range"; }
+  else if (!strcmp(c, "wipe")) {
+    if (jobTo || rec.wipeLeft) err = "busy";
+    else if (!rec.sectors) err = "no flash";
+    else { wipeFor = &l; rec.wipe(); return; }
   } else err = "unknown";
 
   if (err) l.printf("#err %s %s\n", c, err); else l.printf("#ok %s\n", c);
@@ -297,32 +314,53 @@ void receive(Link &l, char ch) {
   l.len = 0; l.overflow = false;
 }
 
-void pumpDump() {
-  if (!dumpTo) return;
-  Link &l = *dumpTo;
-  for (int i = 0; i < 24 && dumpAt < dumpEnd; i++) {
-    if (l.room() < 512) return; // leaves space for replies and live rows
-    Record r;
-    if (!readRecord(dumpAt, r)) { l.print("#err dump read\n"); dumpTo = NULL; return; }
-    dumpAt++;
-    if (r.magic != MAGIC) continue;
-    if (r.state == CLOCK_MARK)
-      l.printf("# clock t=%lu epoch=%lu\n", (unsigned long)r.t, (unsigned long)(r.motion | (uint32_t)r.resp << 16));
-    else l.printf("%lu,%u,%u,%u,%u,%u,%u\n", (unsigned long)r.t, r.state, r.flags, r.posture, r.motion, r.resp, r.snore);
+void base64(const uint8_t *p, int n, char *o) { // n is a multiple of 3
+  static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (; n > 0; n -= 3, p += 3) {
+    uint32_t v = p[0] << 16 | p[1] << 8 | p[2];
+    for (int k = 18; k >= 0; k -= 6) *o++ = A[v >> k & 63];
   }
-  if (dumpAt >= dumpEnd && l.room() >= 512) { l.print("# end\n#ok dump\n"); dumpTo = NULL; }
+  *o = 0;
+}
+void pumpJob() {
+  if (!jobTo) return;
+  Link &l = *jobTo;
+  for (int i = 0; i < 24 && jobAt < jobEnd; i++) {
+    if (l.room() < 1024) return; // leaves space for replies and live rows
+    Record r;
+    if (!rec.read(jobAt, r)) { l.printf("#err %s flash\n", jobCsv ? "dump" : "read"); jobTo = NULL; return; }
+    uint32_t at = jobAt++;
+    if (!jobCsv) { char b[65]; base64((const uint8_t *)&r, 48, b); l.printf("r %lu %s\n", (unsigned long)at, b); continue; }
+    if (r.crc != crc16(&r, offsetof(Record, crc))) continue;
+    if (r.state == CLOCK_MARK) l.printf("# clock t=%lu epoch=%lu\n", (unsigned long)r.t, (unsigned long)markNumber(r));
+    else if (r.state == GAP_MARK) l.printf("# full lost=%lu\n", (unsigned long)markNumber(r));
+    else {
+      char b[300];
+      int n = snprintf(b, sizeof b, "%lu,%u,%u,%u,%u,%u,%u,%u,%u", (unsigned long)r.t, r.state, r.flags, r.posture, r.motion, r.resp, r.snore, r.sound, r.batt * 20);
+      for (int k = 0; k < 15; k++) n += snprintf(b + n, sizeof b - n, ",%d", r.wave[k]);
+      l.printf("%s\n", b);
+    }
+  }
+  if (jobAt >= jobEnd && l.room() >= 1024) { l.print(jobCsv ? "# end\n#ok dump\n" : "#ok read\n"); jobTo = NULL; }
 }
 
-// Last block first: if power fails midway, what remains is still contiguous from address 0.
-void pumpErase() {
-  if (eraseBlock < 0) return;
-  bool ok = flash.eraseBlock(eraseBlock);
-  if (ok) count = min(count, (uint32_t)eraseBlock * (BLOCK / 16));
-  if (ok && --eraseBlock >= 0) return;
-  eraseBlock = -1;
-  if (ok) { bootMark(); clockMark(); }
-  if (eraseFor) eraseFor->print(ok ? "#ok erase\n" : "#err erase flash\n");
-  eraseFor = NULL;
+void pumpStorage() {
+  if (jobTo) return; // never erase under a transfer
+  bool wiping = rec.wipeLeft;
+  bool ok = rec.pump();
+  if (!wiping || (ok && rec.wipeLeft)) return;
+  if (ok) { bootDue = true; clockDue = bootEpoch; lostSeconds = 0; bootIndex = 0xFFFFFFFF; }
+  else rec.wipeLeft = 0;
+  if (wipeFor) wipeFor->print(ok ? "#ok wipe\n" : "#err wipe flash\n");
+  wipeFor = NULL;
+}
+
+// Red LED, for when the app is closed: a blink every 10 s below 3 hours of room, a double blink every
+// 2 s when recording has stopped for lack of room. The motor is never used for this.
+void showRoom() {
+  uint32_t room = rec.room(), ms = millis();
+  bool lit = !room ? ms % 2000 < 40 || (ms % 2000 > 200 && ms % 2000 < 240) : room < 3 * 3600 && ms % 10000 < 40;
+  digitalWrite(LED_RED, lit ? LOW : HIGH); // lit when low
 }
 
 void sendTo(Link &l) {
@@ -344,8 +382,8 @@ void sendTo(Link &l) {
 }
 
 void dropLink(Link &l) {
-  if (dumpTo == &l) dumpTo = NULL;
-  if (eraseFor == &l) eraseFor = NULL; // the erase itself carries on
+  if (jobTo == &l) jobTo = NULL;
+  if (wipeFor == &l) wipeFor = NULL; // the wipe itself carries on
   l.reset();
 }
 
@@ -358,11 +396,16 @@ void setup() {
   Serial.begin(115200);
   InternalFS.begin();
   loadSettings();
-  if (flash.begin()) { capacity = flash.size() / 16; findEnd(); }
-  logging = capacity > 0;
-  bootMark();
   sig.init(SAMPLE_HZ);
   startBluetooth();
+  uint32_t id = 0;
+  if (sd_rand_application_vector_get((uint8_t *)&id, sizeof id) != NRF_SUCCESS) id = NRF_FICR->DEVICEID[0] ^ micros(); // names a fresh log
+  if (flash.begin()) rec.begin(flash.size() / SECTOR, id ? id : 1);
+  pinMode(LED_RED, OUTPUT); digitalWrite(LED_RED, HIGH);
+  PDM.setBufferSize(512);
+  PDM.onReceive(onSound);
+  PDM.begin(1, 16000);
+  PDM.setGain(40); // fixed, so levels compare between nights
   imu.settings.gyroEnabled = 0;
   imu.begin();
   Wire1.setClock(400000);
@@ -378,9 +421,10 @@ void loop() {
   uint8_t ch;
   while (bleRx.read(&ch, 1)) receive(ble, ch);
   while (Serial.available()) receive(usb, Serial.read());
-  pumpErase();
-  pumpDump();
+  pumpStorage();
+  pumpJob();
+  showRoom();
   sendTo(ble);
   sendTo(usb);
-  if (!dumpTo && eraseBlock < 0) delay(10); // lets the chip sleep between batches
+  if (!jobTo && !rec.busy()) delay(10); // lets the chip sleep between batches
 }

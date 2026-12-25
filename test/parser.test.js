@@ -36,3 +36,7 @@ test('export round-trips', () => {
   const d = demoData();
   assert.deepEqual(parseCsv(toCsv(d)).recordings[0], d);
 });
+test('real time from a clock line', () => {
+  const p = parseCsv([HEADER, boot, ...rows(70), '# clock t=50 epoch=1766700050', ...rows(80).slice(70)].join('\n'));
+  assert.deepEqual(p.starts, [1766700000000]); assert.equal(p.recordings[0].t.length, 80);
+});
