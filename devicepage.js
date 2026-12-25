@@ -33,7 +33,7 @@ export function devicePage({ rerender, importDump, setRedraw }) {
     h('div', { className: 'empty' },
       canBluetooth() ? h('button', { className: 'primary', onclick: connect(false) }, 'חיבור למכשיר') : null,
       h('button', { onclick: connect(true) }, 'ניסיון עם מכשיר מדומה')),
-    h('p', { className: 'hint' }, 'החיבור דורש קושחה עם Bluetooth. הקושחה הנוכחית עובדת רק ב-USB.'),
+    h('p', { className: 'hint' }, 'החיבור דורש קושחה עם Bluetooth. בפעם הראשונה הטלפון יבקש קוד: חבר את המכשיר למחשב ושלח pin במסוף הסריאלי.'),
   ];
 
   const s = dev.status, c = dev.config;
@@ -98,6 +98,8 @@ export function devicePage({ rerender, importDump, setRedraw }) {
       stat('מצב', STATES[s.state] ?? '—'), stat('סוללה', s.batt_mv ? `${(s.batt_mv / 1000).toFixed(2)} V` : '—'),
       stat('הקלטה', s.log ? 'פועלת' : 'עצורה'), stat('שמור במכשיר', hm(s.records ?? 0)),
       stat('זיכרון בשימוש', s.capacity ? `${Math.round(s.records / s.capacity * 100)}%` : '—')),
+    s.imu === 0 ? h('p', { className: 'note' }, 'חיישן התנועה לא מגיב, ולכן לא נשמרות דגימות.') : null,
+    s.capacity && s.records >= s.capacity ? h('p', { className: 'note' }, 'הזיכרון מלא וההקלטה נעצרה. הורד את ההקלטות ואז מחק אותן מהמכשיר.') : null,
     h('div', { className: 'row' },
       act('רענון', reload),
       act(s.log ? 'עצירת הקלטה' : 'התחלת הקלטה', async () => { await dev.request(`log ${s.log ? 0 : 1}`); await reload(); }),

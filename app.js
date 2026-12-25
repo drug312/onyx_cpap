@@ -100,7 +100,7 @@ async function home() {
     h('button', { onclick: demo }, 'הצגת נתוני הדגמה'),
     h('details', {}, h('summary', {}, 'איך משיגים את הקובץ?'), h('ol', {},
       h('li', {}, 'חבר את המכשיר למחשב ב-USB ופתח מסוף סריאלי במהירות 115200.'),
-      h('li', {}, 'שלח את הפקודה ', ltr('d'), ' וחכה לשורה ', ltr('# end'), '.'),
+      h('li', {}, 'שלח את הפקודה ', ltr('d'), ' עם Enter וחכה לשורה ', ltr('# end'), '.'),
       h('li', {}, 'שמור את כל הפלט כקובץ ', ltr('.csv'), ' והעבר אותו לטלפון.'))))];
   return [
     h('div', { className: 'bar' }, h('h2', {}, 'הקלטות'), h('button', { className: 'primary', onclick: pick }, 'פתיחת קובץ')),

@@ -26,8 +26,8 @@ export function parseCsv(text) {
     line = line.replace(/^\s*[\d:.]+\s*->\s*/, '').trim();
     if (!line) continue;
     if (line.startsWith('t,state,')) { cut(); sawHeader = true; ended = false; continue; }
-    const boot = line.match(/^#\s*boot\b.*\bepoch=(\d+)/); // power-on time, when the device knows it
-    if (boot) { cut(); if (Number(boot[1])) start = Number(boot[1]) * 1000; continue; }
+    const clock = line.match(/^#\s*clock t=(\d+) epoch=(\d+)/); // the app told the device the time at second t
+    if (clock) { start = (clock[2] - clock[1]) * 1000; continue; }
     if (/^#\s*end/i.test(line)) { ended = true; continue; }
     const parts = line.split(',');
     if (!/^\d/.test(line) || parts.length < 2) continue; // log chatter
@@ -105,11 +105,12 @@ export function summarize(d) {
 // Re-run the firmware's once-per-second decision with other thresholds.
 export function classify(d, cfg) {
   const out = new Uint8Array(d.t.length);
-  let still = 0, quiet = 0;
+  let still = 0, quiet = 0; // must match Decider in firmware/onyx_logger/logic.h
   for (let i = 0; i < out.length; i++) {
     if (d.motion[i] > cfg.motion_thr) { still = quiet = 0; continue; }
     if (++still < cfg.sleep_after) continue;
-    quiet = d.resp[i] >= cfg.resp_thr || d.snore[i] >= cfg.snore_thr ? 0 : quiet + 1;
+    // Flag 2: the motor shook the sensor, so this second says nothing about breathing.
+    if (!(d.flags[i] & 2)) quiet = d.resp[i] >= cfg.resp_thr || d.snore[i] >= cfg.snore_thr ? 0 : quiet + 1;
     out[i] = quiet >= cfg.quiet_s ? EVENT : quiet >= 3 ? SUSPECT : ASLEEP;
   }
   return out;

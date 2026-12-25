@@ -30,7 +30,7 @@ export function simTransport({ chunk = 37 } = {}) {
     dump: () => {
       if (!data) return '#dump records=0\n# end\n';
       const [head, ...rows] = toCsv(data).split('\n');
-      return `#dump records=${data.t.length}\n${head}\n0,255,0,0,0,0,0\n# boot epoch=${epoch}\n${rows.join('\n')}\n`;
+      return `#dump records=${data.t.length}\n${head}\n0,255,0,0,0,0,0\n# clock t=0 epoch=${epoch}\n${rows.join('\n')}\n`;
     },
     erase: () => { data = null; return ''; },
     motor: () => '',

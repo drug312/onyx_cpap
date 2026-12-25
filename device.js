@@ -24,7 +24,11 @@ export async function bluetoothTransport() {
       }
     };
     return tr;
-  } catch (e) { dev.gatt.disconnect(); throw e; }
+  } catch (e) {
+    dev.gatt.disconnect();
+    // Some phones fail the first access while the pairing dialog is still open.
+    throw new Error(`${e.message}. אם הטלפון ביקש קוד, אשר אותו ונסה להתחבר שוב`);
+  }
 }
 
 export const parsePairs = s => Object.fromEntries([...s.matchAll(/(\w+)=(\S+)/g)]

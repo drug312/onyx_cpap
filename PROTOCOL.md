@@ -1,6 +1,6 @@
 # פרוטוקול בין האפליקציה למכשיר, גרסה 1
 
-**מצב:** צד האפליקציה כתוב ונבדק מול מכשיר מדומה (`sim.js`). קושחה שתומכת בפרוטוקול עדיין לא נכתבה.
+**מצב:** האפליקציה נבדקה מול מכשיר מדומה (`sim.js`). הקושחה (`firmware/onyx_logger`) מתקמפלת והלוגיקה שלה נבדקה במחשב, אבל היא עוד לא רצה על לוח אמיתי.
 
 ## Transport
 
@@ -21,7 +21,7 @@ The app sends one command at a time. Each ends with `#ok <command>` or `#err <co
 |---|---|
 | `hello` | `#hello proto=1 fw=<version> board=<name>` |
 | `time <unix seconds>` | sets the clock |
-| `status` | `#status t= state= batt_mv= records= capacity= log=0/1 live=0/1` |
+| `status` | `#status t= state= batt_mv= records= capacity= log=0/1 live=0/1 imu=0/1` |
 | `get` | `#cfg <key>=<value> …` (all keys) |
 | `set <key>=<value> …` | all or nothing; stored across restarts |
 | `defaults` | restores the defaults below |
@@ -32,7 +32,8 @@ The app sends one command at a time. Each ends with `#ok <command>` or `#err <co
 | `motor` | one `pulse1_ms` pulse at `motor_pwm` |
 
 CSV: `t,state,flags,posture,motion_mg,resp_0.1mg,snore_0.1mg`. Every power-on begins with a row whose
-state is 255, followed by `# boot epoch=<unix seconds at t=0>` when the clock was set during that power-on.
+state is 255. `# clock t=<s> epoch=<unix seconds>` anywhere within a power-on gives the real time at second `t`.
+In `flags`, bit 0 marks a second where a pulse was due and bit 1 a second shaken by the motor.
 
 ## Settings
 
@@ -52,6 +53,8 @@ state is 255, followed by `# boot epoch=<unix seconds at t=0>` when the clock wa
 
 - Validate every range itself, and clamp the motor to 178/255 at the point of output as well.
 - Vibration is off by default and never runs while awake.
-- Bluetooth work must not delay the 200 Hz sampling; `dump` yields between rows.
-- Require pairing before accepting writes, so that a stranger nearby cannot erase or reconfigure.
+- Bluetooth work must not delay the 416 Hz sampling; `dump` yields between rows.
+- Require pairing with the board's PIN, so that a stranger nearby cannot erase or reconfigure.
+  The USB-only command `pin` shows it.
+- At most three pulses, 5 s apart, then a one-minute pause. Movement ends a pulse at once.
 - Losing the connection turns `live` off and does not affect logging.
