@@ -31,6 +31,28 @@ export async function bluetoothTransport() {
   }
 }
 
+// The same protocol over a USB cable, in Chrome or Edge on a computer.
+export const canSerial = () => !!navigator.serial;
+export async function serialTransport() {
+  const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x2886 }] });
+  await port.open({ baudRate: 115200 });
+  await port.setSignals?.({ dataTerminalReady: true });
+  const reader = port.readable.getReader(), writer = port.writable.getWriter(), utf8 = new TextDecoder();
+  const tr = {
+    usb: true,
+    write: text => writer.write(new TextEncoder().encode(text)),
+    close: async () => {
+      try { await reader.cancel(); } catch { /* already unplugged */ }
+      try { writer.releaseLock(); reader.releaseLock(); await port.close(); } catch { /* already closed */ }
+    },
+  };
+  (async () => {
+    try { for (;;) { const { value, done } = await reader.read(); if (done) break; tr.onData?.(utf8.decode(value, { stream: true })); } } catch { /* unplugged */ }
+    tr.onClose?.();
+  })();
+  return tr;
+}
+
 export const parsePairs = s => Object.fromEntries([...s.matchAll(/(\w+)=(\S+)/g)]
   .map(([, k, v]) => [k, /^-?\d+$/.test(v) ? Number(v) : v]));
 
@@ -86,6 +108,7 @@ export class Device {
     this.info = await this.#read('hello', '#hello');
     if (this.info.proto !== PROTOCOL) throw new Error(`הקושחה והאפליקציה לא באותה גרסה (${this.info.proto} מול ${PROTOCOL}). עדכן את שתיהן`);
     await this.request(`time ${Math.round(Date.now() / 1000)}`);
+    if (this.tr.usb) await this.request('pin', l => { if (l.startsWith('#pin ')) this.pin = l.slice(5); });
     await this.refresh();
   }
   async refresh() {

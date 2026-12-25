@@ -1,5 +1,5 @@
 import { h, ltr, say, hm, stat, settingField } from './ui.js';
-import { Device, bluetoothTransport, canBluetooth } from './device.js';
+import { Device, bluetoothTransport, canBluetooth, serialTransport, canSerial } from './device.js';
 import { sync } from './sync.js';
 import * as store from './store.js';
 import { snapshot, storageNotice } from './notice.js';
@@ -39,9 +39,10 @@ export function devicePage({ rerender, notice, markerButton, setRedraw }) {
       if (e.name !== 'NotFoundError') say(`הפעולה לא הושלמה: ${e.message}`); // NotFoundError: chooser closed
     } finally { busy = false; }
   };
-  const connect = simulated => guard(async () => {
+  const connect = kind => guard(async () => {
     say('מתחבר…');
-    const tr = simulated ? (await import('./sim.js')).simTransport() : await bluetoothTransport();
+    const simulated = kind === 'sim';
+    const tr = simulated ? (await import('./sim.js')).simTransport() : kind === 'usb' ? await serialTransport() : await bluetoothTransport();
     const d = new Device(tr);
     try { await d.init(); } catch (e) { d.close(); throw e; }
     dev = d; sim = simulated; live = null; lastSync = null; syncText = '';
@@ -60,10 +61,11 @@ export function devicePage({ rerender, notice, markerButton, setRedraw }) {
         h('p', {}, 'באייפון: פתח את אותה כתובת בדפדפן עם Web Bluetooth, למשל Bluefy. באנדרואיד: Chrome.'),
         h('p', {}, 'כל דפדפן שומר הקלטות בנפרד. גיבוי מעביר אותן ביניהם.')),
     h('div', { className: 'empty' },
-      canBluetooth() ? h('button', { className: 'primary', onclick: connect(false) }, 'חיבור למכשיר') : null,
-      h('button', { onclick: connect(true) }, 'ניסיון עם מכשיר מדומה')),
+      canBluetooth() ? h('button', { className: 'primary', onclick: connect('bluetooth') }, 'חיבור למכשיר') : null,
+      canSerial() ? h('button', { onclick: connect('usb') }, 'חיבור בכבל USB') : null,
+      h('button', { onclick: connect('sim') }, 'ניסיון עם מכשיר מדומה')),
     markerButton(),
-    h('p', { className: 'hint' }, 'החיבור דורש את הקושחה מהריפו. בפעם הראשונה הטלפון יבקש קוד: חבר את המכשיר למחשב ושלח pin במסוף הסריאלי.'),
+    h('p', { className: 'hint' }, 'החיבור דורש את הקושחה מהריפו. בפעם הראשונה הטלפון יבקש קוד: חבר את המכשיר למחשב, פתח שם את הדף הזה ב-Chrome ולחץ "חיבור בכבל USB". הקוד יופיע כאן.'),
   ];
 
   const s = dev.status, c = dev.config;
@@ -120,6 +122,7 @@ export function devicePage({ rerender, notice, markerButton, setRedraw }) {
   return [
     h('div', { className: 'bar' }, h('h2', {}, 'מכשיר'), h('button', { onclick: () => dev?.close() }, 'ניתוק')),
     sim ? h('p', { className: 'note' }, 'זה מכשיר מדומה עם נתונים מומצאים.') : null,
+    dev.pin ? h('p', { className: 'note' }, 'קוד החיבור לטלפון: ', h('strong', {}, ltr(dev.pin)), '. הטלפון מבקש אותו בחיבור הראשון.') : null,
     h('dl', { className: 'stats' },
       stat('מצב', STATES[s.state] ?? '—'), stat('סוללה', s.batt_mv ? `${(s.batt_mv / 1000).toFixed(2)} V` : '—'),
       stat('הקלטה', s.log ? 'פועלת' : 'עצורה')),

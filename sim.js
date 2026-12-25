@@ -52,6 +52,7 @@ export function simTransport({ chunk = 180, data = demoData(), capacity = 43520 
     },
     wipe: () => { first = recs.length; return ''; },
     motor: () => '',
+    pin: () => '#pin 012345\n',
   };
   tr.write = async text => {
     buf += text;
